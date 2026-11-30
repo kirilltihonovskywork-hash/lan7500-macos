@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: GPL-2.0 -->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- TEMPLATE. The Makefile substitutes __TEAM_ID__ from APP_PROFILE and writes
+	     the real entitlements into build/gen, so no Apple Team ID is checked in.
+	     See LAN7500Driver/LAN7500Driver.entitlements.in for the details. -->
+	<key>com.apple.application-identifier</key>
+	<string>__TEAM_ID__.com.local.lan7500</string>
+	<key>com.apple.developer.system-extension.install</key>
+	<true/>
+	<key>com.apple.developer.team-identifier</key>
+	<string>__TEAM_ID__</string>
+</dict>
+</plist>

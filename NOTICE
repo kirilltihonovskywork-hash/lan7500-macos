@@ -1,0 +1,84 @@
+LAN7500-Driver
+
+A port of smsc95xx-macos (below) to the Microchip/SMSC LAN7500 (USB 0424:7500).
+The LAN7500 register map, bring-up sequence, PHY setup and RX/TX framing are derived
+from the Linux kernel driver:
+
+    drivers/net/usb/smsc75xx.c, smsc75xx.h
+    SPDX-License-Identifier: GPL-2.0-or-later
+    Copyright (C) 2007-2010 SMSC (now Microchip Technology Inc.)
+
+Licensed under GPL-2.0 like the work it derives from.
+
+===============================================================================
+smsc95xx-macos
+Copyright (C) 2026 Stewart Allen
+
+This program is free software licensed under the GNU General Public License,
+version 2. See the LICENSE file for the full text.
+
+-------------------------------------------------------------------------------
+Derived work: LAN9500A USB Ethernet controller (smsc95xx)
+-------------------------------------------------------------------------------
+
+This driver is a port of the Linux kernel driver for the SMSC/Microchip LAN95xx
+USB-Ethernet controllers:
+
+    drivers/net/usb/smsc95xx.c
+    SPDX-License-Identifier: GPL-2.0-or-later
+    Copyright (C) 2007-2008 SMSC (now Microchip Technology Inc.)
+
+The chip initialisation sequence, register programming order, register/bit
+definitions, and half-duplex configuration are derived from that source.
+
+The upstream driver has had additional contributors and copyright holders over
+its history. Anyone redistributing this project should confirm the copyright
+line above against the exact upstream revision they are tracking; the notice
+here reflects the header of the current mainline file
+(drivers/net/usb/smsc95xx.c).
+
+Register addresses and bit definitions also correspond to facts published in
+Microchip's LAN9500A datasheet. The programming *sequences* are the part derived
+from the GPL-licensed Linux source.
+
+-------------------------------------------------------------------------------
+Derived work: LAN8670 PHY configuration (microchip_t1s)
+-------------------------------------------------------------------------------
+
+This driver's LAN8670 PHY configuration module is derived from the Linux kernel
+driver for Microchip 10BASE-T1S PHYs:
+
+    drivers/net/phy/microchip_t1s.c (Linux v6.18)
+    SPDX-License-Identifier: GPL-2.0+
+    MODULE_AUTHOR("Ramón Nordin Rodriguez")
+    (The file has no copyright line.)
+
+MODULE_AUTHOR names the driver's original author (LAN867x Rev B1 support, 2023).
+The parts this module derives from -- the LAN867x Rev C1/C2 configuration
+(lan867x_revc_config_init), the reset-complete check, the trim offset
+derivation and the CFGPARAM indirect read -- were contributed upstream by
+Parthiban Veerasooran of Microchip Technology Inc. (2023-2024). Because the
+file carries no copyright line, copyright rests with its contributors; anyone
+redistributing this project should confirm the attribution against the
+upstream history of the revision they track.
+
+The LAN8670 Rev C2 configuration sequence, the reset-complete check
+(STS2.RESETC), the offset derivation from trim registers, and the indirect read
+of the trim values through
+CFGPARAM_ADDR/CTRL/DATA (0xD8/0xDA/0xD9) are derived from that source. The
+configuration values were cross-checked against Microchip Application Note
+AN1699 Rev G (DS60001699G), which is followed where the two differ.
+
+The module's LAN8670/1 Rev D0 register values and their order are not derived
+from Linux: Linux v6.18, the version this module derives from, has no Rev D0
+support (mainline added it in v6.19, with the same values). They are facts from
+AN1699 Rev G (DS60001699G), section 2.1, Table 2-1, and the LSCTL value is the
+setting AN1699 gives for compatibility with earlier revisions. The Rev D0
+configuration reuses the module's reset-complete check, derived from Linux as
+above. Microchip's out-of-tree EVB driver writes the same values; none of its
+code is copied.
+
+-------------------------------------------------------------------------------
+
+The present work is therefore a derivative work of both and is distributed under
+GPL-2.0, a permitted narrowing of the upstream "or later" grants.

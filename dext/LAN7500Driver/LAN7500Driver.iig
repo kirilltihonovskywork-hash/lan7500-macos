@@ -1,0 +1,139 @@
+/* SPDX-License-Identifier: GPL-2.0 */
+/*
+ * DriverKit driver for the Microchip/SMSC LAN9500A USB 2.0 Ethernet controller.
+ * Ported from Linux's in-tree lan7500 driver.
+ */
+
+#ifndef LAN7500Driver_h
+#define LAN7500Driver_h
+
+#include <Availability.h>
+#include <DriverKit/IOService.iig>
+#include <USBDriverKit/IOUSBHostInterface.iig>
+#include <USBDriverKit/IOUSBHostPipe.iig>
+#include <DriverKit/IODataQueueDispatchSource.iig>
+#include <DriverKit/IOTimerDispatchSource.iig>
+#include <NetworkingDriverKit/IOUserNetworkEthernet.iig>
+
+class LAN7500Driver: public IOUserNetworkEthernet
+{
+public:
+    virtual bool init() override;
+    virtual void free() override;
+    virtual kern_return_t Start(IOService *provider) override;
+    virtual kern_return_t Stop(IOService *provider) override;
+
+    /* LOCALONLY: these run entirely inside the driver process, so iig should not
+     * generate cross-process dispatch for them. */
+    virtual kern_return_t readRegister(uint32_t offset, uint32_t *value) LOCALONLY;
+    virtual kern_return_t writeRegister(uint32_t offset, uint32_t value) LOCALONLY;
+    virtual kern_return_t miiRead(uint8_t phy, uint8_t reg, uint16_t *value) LOCALONLY;
+    virtual kern_return_t eepromRead(uint16_t offset, uint8_t *buf, size_t len) LOCALONLY;
+
+    /* USB bulk completion callbacks. TYPE(IOUSBHostPipe::CompleteAsyncIO) is what makes
+     * iig generate CreateActionRxComplete/CreateActionTxComplete on this class; there is
+     * no CreateActionCompleteAsyncIO in the SDK, and CompleteAsyncIO itself is pure
+     * virtual on the pipe and marked TARGET, so it must not be overridden here. */
+    virtual void RxComplete(OSAction *action, IOReturn status, uint32_t actualByteCount,
+                            uint64_t completionTimestamp) TYPE(IOUSBHostPipe::CompleteAsyncIO);
+    virtual void TxComplete(OSAction *action, IOReturn status, uint32_t actualByteCount,
+                            uint64_t completionTimestamp) TYPE(IOUSBHostPipe::CompleteAsyncIO);
+
+    /* The TX doorbell: the network stack enqueueing a packet on the TX submission queue
+     * makes that queue's shared-memory data queue non-empty, which is delivered here.
+     * TYPE(IODataQueueDispatchSource::DataAvailable) is what makes iig generate
+     * CreateActionTxDataAvailable on this class -- the same mechanism as the pipe
+     * completions above, and DataAvailable itself is pure virtual and TARGET on the
+     * source, so it must not be overridden here. */
+    virtual void TxDataAvailable(OSAction *action)
+        TYPE(IODataQueueDispatchSource::DataAvailable);
+
+    /* The idle-RX backoff timer. TYPE(IOTimerDispatchSource::TimerOccurred) makes iig
+     * generate CreateActionRxBackoffExpired on this class. Fires once, LAN7500_RX_BACKOFF_NS
+     * after a run of completions that delivered nothing, and re-arms the bulk IN read, so an
+     * idle device does not spin. TimerOccurred is private and TARGET on the source, so it
+     * must not be overridden here. */
+    virtual void RxBackoffExpired(OSAction *action, uint64_t time)
+        TYPE(IOTimerDispatchSource::TimerOccurred);
+
+    /* Link poll: reads BMSR once a second while the interface is enabled and reports
+     * link up/down with the negotiated media. */
+    virtual void LinkPollExpired(OSAction *action, uint64_t time)
+        TYPE(IOTimerDispatchSource::TimerOccurred);
+    virtual void pollLink() LOCALONLY;
+
+    /* Datapath, implemented in LAN7500Driver_datapath.cpp.
+     *
+     * Teardown is two phases because IOService::Stop requires cancelling in-flight
+     * asynchronous work and waiting for its cancellation handlers BEFORE calling super:
+     *   quiesceDatapath() stops new work and synchronously aborts the USB pipes (the
+     *   completion callbacks are not joined; their null guards cover late delivery);
+     *   releaseDatapath() drops the objects, and must run only once every dispatch-source
+     *   cancellation handler has fired. Stop() sequences the two around its Cancel calls. */
+    virtual kern_return_t setupDatapath() LOCALONLY;
+    virtual void          quiesceDatapath() LOCALONLY;
+    virtual void          releaseDatapath() LOCALONLY;
+    /* The joined half of teardown, shared by Stop() and Start()'s registration-failure
+     * path: Cancel every dispatch source and run the resource release and super::Stop
+     * from the last cancellation handler. quiesceDatapath() must have run first. */
+    virtual kern_return_t finishStop(IOService *provider) LOCALONLY;
+    virtual kern_return_t armRxRead() LOCALONLY;
+    /* The single re-arm decision point for RxComplete. `carriedData` says whether the
+     * completion that is asking to re-arm actually delivered bytes; that is the only input
+     * the backoff needs. LOCALONLY -- it runs entirely in-process. */
+    virtual void          rearmRxRead(bool carriedData) LOCALONLY;
+    /* One line of datapath totals at each point a run of traffic ends (interface disable
+     * and teardown). Survives a default build, unlike the DIAG6/DIAG7 tracing, so it
+     * answers "did it move frames, and did it lose any" from `log show`. `why` names the
+     * moment. */
+    virtual void          logDatapathCounters(const char *why) LOCALONLY;
+
+    /* Deprecated in the SDK but still pure virtual, so all nine must exist or the
+     * class will not instantiate. v1 implements none of them: no multicast
+     * filtering, no WoL, no media selection, no checksum offload. */
+    virtual kern_return_t SetInterfaceEnable(bool isEnable) override;
+    /* The live callback for ifconfig up/down -- distinct from the deprecated
+     * capital-S pure virtual above. */
+    virtual IOReturn      setInterfaceEnable(bool enable) override;
+
+    /* The live/deprecated promiscuous pair. The live one toggles MAC_CR.PRMS. */
+    virtual kern_return_t SetPromiscuousModeEnable(bool enable) override;
+    virtual IOReturn      setPromiscuousModeEnable(bool enable) override;
+
+    /* The MTU pair the stack actually calls. The deprecated SetMTU/GetMaxTransferUnit are
+     * on a dead path, so overriding only those would let the framework default accept any
+     * MTU and hand us frames larger than the pool buffers. */
+    virtual IOReturn      setMaxTransferUnit(uint32_t mtu) override;
+    virtual uint32_t      getMaxTransferUnit() override;
+    /* Serve the EEPROM MAC read by Start() to the network stack. LOCALONLY NDK_21
+     * per IOUserNetworkEthernet.iig:309. */
+    virtual kern_return_t getHardwareAddress(ether_addr_t *addr) override;
+    virtual IOReturn getSupportedMediaArray(MediaWord *mediaArray,
+                                            uint32_t *mediaCount) override;
+    /* Live getHardwareAssists returns the flags directly (LOCALONLY NDK_21). Overrides the
+     * base default to keep the stack from using offloads we do not implement. */
+    virtual uint32_t getHardwareAssists() override;
+    /* Advertise no TSO. IOUserNetworkEthernet.iig:375 (LOCALONLY NDK_22). */
+    virtual IOReturn getTSOOptions(IOUserNetworkTSOOptions *options) override;
+    /* Live setHardwareAssists, called with the assists the stack wishes to enable.
+     * IOUserNetworkEthernet.iig:369 (LOCALONLY NDK_22). We support none of them. */
+    virtual IOReturn setHardwareAssists(uint32_t hardwareAssists, uint32_t hardwareAssistsMask) override;
+    /* These two must name deprecated SDK types, because the pure virtuals they
+     * override are themselves declared with them. See DK_CXXFLAGS in the Makefile
+     * for why -Wdeprecated-declarations is disabled for the dext. */
+    virtual kern_return_t SetMulticastAddresses(const IOUserNetworkMACAddress *addresses,
+                                                uint32_t count) override;
+    virtual kern_return_t SetAllMulticastModeEnable(bool enable) override;
+    virtual kern_return_t SelectMediaType(IOUserNetworkMediaType mediaType) override;
+    virtual kern_return_t SetWakeOnMagicPacketEnable(bool enable) override;
+    virtual kern_return_t SetMTU(uint32_t mtu) override;
+    virtual kern_return_t GetMaxTransferUnit(uint32_t *mtu) override;
+    virtual kern_return_t SetHardwareAssists(uint32_t hardwareAssists) override;
+    virtual kern_return_t GetHardwareAssists(uint32_t *hardwareAssists) override;
+
+    /* The TX data offset the stack reserves ahead of every packet: room for the 8-byte
+     * command header. LOCALONLY NDK per IOUserNetworkEthernet.iig:360. */
+    virtual uint16_t      getTxDataOffset() override;
+};
+
+#endif /* LAN7500Driver_h */

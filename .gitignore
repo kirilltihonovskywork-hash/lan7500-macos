@@ -1,0 +1,52 @@
+# Superpowers process artifacts (design specs, implementation plans, run state) — kept local
+docs/superpowers/
+.superpowers/
+
+# DriverKit build output
+dext/build/
+
+# macOS
+.DS_Store
+
+# Xcode
+build/
+DerivedData/
+*.xcuserstate
+*.xcuserdatad/
+xcuserdata/
+*.xcscmblueprint
+*.xccheckout
+*.moved-aside
+*.hmap
+*.ipa
+*.dSYM.zip
+*.dSYM
+
+# Swift Package Manager
+.build/
+.swiftpm/
+Package.resolved
+
+# DriverKit / codesign scratch
+*.dext.zip
+*.provisionprofile
+entitlements.local.plist
+
+# Local signing configuration: identity name, profile paths, Apple Team ID.
+# .env.example is the committed template. Never commit .env itself.
+.env
+.env.*
+!.env.example
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# Compiled helper tools
+tools/usb-reenumerate/usb-reenumerate
+tools/lan7500-probe/lan7500-probe
+tools/lan7500-probe/test_proto
+
+# Captured system logs (contain machine details)
+driver-log.txt
