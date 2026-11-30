@@ -55,8 +55,6 @@ the adapter is USB 2.0) and sleep/wake.
 
 ## Install
 
-Requires Xcode (for the DriverKit SDK).
-
 1. **Disable SIP.** Shut down, hold the power button until "Loading startup options", choose
    Options → Continue, then Utilities → Terminal:
    ```sh
@@ -68,17 +66,34 @@ Requires Xcode (for the DriverKit SDK).
    systemextensionsctl developer on
    sudo nvram boot-args="amfi_get_out_of_my_way=0x1"
    ```
-3. **Build and install:**
+3. **Install the driver.** No Xcode needed: download `lan7500-macos-vX.Y.zip` from
+   [Releases](https://github.com/kirilltihonovskywork-hash/lan7500-macos/releases/latest), then in
+   Terminal:
    ```sh
-   git clone https://github.com/kirilltihonovskywork-hash/lan7500-macos.git
-   cd lan7500-macos/dext
-   make install
+   cd ~/Downloads
+   ditto -x -k lan7500-macos-v0.2.zip .
+   xattr -dr com.apple.quarantine LAN7500Installer.app
+   rm -rf /Applications/LAN7500Installer.app && mv LAN7500Installer.app /Applications/
+   /Applications/LAN7500Installer.app/Contents/MacOS/LAN7500Installer activate
    ```
-   If macOS asks, allow the extension in System Settings → General → Login Items & Extensions.
+   (Use the file name of the version you downloaded.) The `xattr` line is needed because the app
+   is not notarized; macOS would otherwise refuse to open it. If macOS asks, allow the extension
+   in System Settings → General → Login Items & Extensions.
 4. Plug in the adapter (or replug it). A new Ethernet interface appears in System Settings → Network.
 
-Update: `git pull && make install`, then replug the adapter. `make status` shows which version is
-running. Remove: `make uninstall`.
+**Update:** repeat step 3 with the new release, then replug the adapter.
+**Remove:** `/Applications/LAN7500Installer.app/Contents/MacOS/LAN7500Installer deactivate`,
+then delete the app.
+
+### Build from source instead
+
+Requires Xcode (for the DriverKit SDK). After steps 1–2:
+```sh
+git clone https://github.com/kirilltihonovskywork-hash/lan7500-macos.git
+cd lan7500-macos/dext
+make install      # make status: running vs staged version; make uninstall
+```
+then replug the adapter.
 
 ### Restoring security
 
@@ -138,6 +153,8 @@ Vendor ID `0x0424` і Product ID `0x7500`. Бренд не важливий.
 будь-якому Mac з Apple Silicon і macOS 15 або новішою.
 
 **Встановлення** — кроки 1–4 вище: вимкнути SIP у режимі відновлення, увімкнути режим розробника
-і boot-аргумент, зібрати `make install` (потрібен Xcode), перепідключити адаптер.
+і boot-аргумент, завантажити готовий zip з
+[Releases](https://github.com/kirilltihonovskywork-hash/lan7500-macos/releases/latest) і виконати
+команди з кроку 3 у Терміналі (Xcode не потрібен), перепідключити адаптер.
 
 Повідомлення про результат на вашому Mac і адаптері (issue на GitHub) дуже допоможуть.
