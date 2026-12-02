@@ -331,6 +331,48 @@ mediaWordFor(const lan7500_link_mode &m)
                               : kIOUserNetworkMediaOptionHalfDuplex);
 }
 
+/* A Mac sleep can power the USB port down or reset the chip without the device
+ * re-enumerating: afterwards the MAC is unconfigured and the PHY reads BMSR 0x0000, and
+ * nothing works until the adapter is replugged. These two detect that and run the full
+ * bring-up again. */
+static bool
+chipLostConfiguration(LAN7500Driver *driver, uint16_t *bmsrOut)
+{
+    lan7500_io io = { driver, quietRegRead, quietRegWrite, dextSleepMs };
+    uint32_t   macRx = 0, addrl = 0, wantLo = 0, wantHi = 0;
+    uint16_t   bmsr = 0;
+
+    if (driver->readRegister(LAN7500_REG_MAC_RX, &macRx) != kIOReturnSuccess ||
+        driver->readRegister(LAN7500_REG_RX_ADDRL, &addrl) != kIOReturnSuccess ||
+        lan7500_phy_read(&io, LAN7500_PHY_ADDR, LAN7500_MII_BMSR, &bmsr) != 0) {
+        return true;   /* not answering sensibly: re-init is the only way back */
+    }
+    lan7500_mac_to_regs(driver->ivars->macAddress, &wantLo, &wantHi);
+    *bmsrOut = bmsr;
+    return !(macRx & LAN7500_MAC_RX_RXEN) || addrl != wantLo ||
+           bmsr == 0x0000 || bmsr == 0xFFFF;
+}
+
+static kern_return_t
+reinitChip(LAN7500Driver *driver, const char *why)
+{
+    lan7500_io io = { driver, quietRegRead, quietRegWrite, dextSleepMs };
+    uint32_t   pmt = 0;
+
+    Log("chip lost its configuration (%{public}s) -- running the bring-up again", why);
+    /* PHY_PWRUP first, as Linux does on resume, in case the PHY was powered down. */
+    if (driver->readRegister(LAN7500_REG_PMT_CTL, &pmt) == kIOReturnSuccess) {
+        driver->writeRegister(LAN7500_REG_PMT_CTL, pmt | LAN7500_PMT_CTL_PHY_PWRUP);
+    }
+    kern_return_t ret = sharedResultToIOReturn(
+        lan7500_init_seq(&io, driver->ivars->macAddress, false));
+    Log("re-init %{public}s: 0x%x", ret == kIOReturnSuccess ? "done" : "FAILED", ret);
+    /* The link restarts autoneg: let the next poll report it fresh. */
+    driver->ivars->linkReported = true;
+    driver->ivars->linkMedia    = 0;
+    return ret;
+}
+
 void
 LAN7500Driver::pollLink(void)
 {
@@ -344,6 +386,11 @@ LAN7500Driver::pollLink(void)
     if (lan7500_phy_read(&io, LAN7500_PHY_ADDR, LAN7500_MII_BMSR, &bmsr) != 0 ||
         lan7500_phy_read(&io, LAN7500_PHY_ADDR, LAN7500_MII_BMSR, &bmsr) != 0) {
         return;   /* readRegister logged it; try again next tick */
+    }
+    if (bmsr == 0x0000 || bmsr == 0xFFFF) {
+        /* A real PHY never reads all zeros or all ones: the chip was reset under us. */
+        reinitChip(this, "PHY reads BMSR 0x0000/0xFFFF while polling");
+        return;
     }
     bool up = lan7500_bmsr_link_up(bmsr) && (bmsr & LAN7500_BMSR_ANEG_DONE);
     MediaWord media = kIOUserNetworkMediaEthernetAuto;
@@ -1089,6 +1136,17 @@ LAN7500Driver::setInterfaceEnable(bool enable)
     if (enable && ivars->stopping) {
         Log("setInterfaceEnable(true) refused: teardown in progress");
         return kIOReturnOffline;
+    }
+
+    /* The family re-enables the interface on wake; make sure the chip survived the sleep.
+     * Before the queues and the RX read, so nothing is in flight during a lite reset. */
+    if (enable) {
+        uint16_t bmsr = 0;
+        if (chipLostConfiguration(this, &bmsr)) {
+            char why[48];
+            snprintf(why, sizeof(why), "at interface enable, BMSR 0x%04x", bmsr);
+            reinitChip(this, why);
+        }
     }
 
     static const char *const queueNames[4] = {

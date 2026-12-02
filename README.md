@@ -47,11 +47,13 @@ version and adapter name, so this table can grow.
 - Plug-and-play interface (`enX`), DHCP, IPv4/IPv6, mDNS
 - Real link state: cable in/out is detected, speed and duplex (10/100/1000) are reported
 - Recovery after the cable is unplugged and plugged back in
+- Recovery after the Mac sleeps (the chip loses its configuration in sleep; the driver detects
+  that on wake and re-initialises it, no replug needed)
 - Measured: ~90 Mb/s down / ~73 Mb/s up on a 100BASE-TX link
 
 Not implemented: checksum/TSO offload, multicast hash filter (all multicast is accepted), MTU
 other than 1500, wake-on-LAN. **Not tested yet:** a gigabit link (expect 200–300 Mb/s at best,
-the adapter is USB 2.0) and sleep/wake.
+the adapter is USB 2.0).
 
 ## Install
 
@@ -71,7 +73,7 @@ the adapter is USB 2.0) and sleep/wake.
    Terminal:
    ```sh
    cd ~/Downloads
-   ditto -x -k lan7500-macos-v0.2.zip .
+   ditto -x -k lan7500-macos-v0.3.zip .
    xattr -dr com.apple.quarantine LAN7500Installer.app
    rm -rf /Applications/LAN7500Installer.app && mv LAN7500Installer.app /Applications/
    /Applications/LAN7500Installer.app/Contents/MacOS/LAN7500Installer activate
