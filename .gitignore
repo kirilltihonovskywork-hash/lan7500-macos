@@ -50,3 +50,7 @@ tools/lan7500-probe/test_proto
 
 # Captured system logs (contain machine details)
 driver-log.txt
+
+# iCloud conflict copies ("file 2")
+* [0-9]
+* [0-9].*
