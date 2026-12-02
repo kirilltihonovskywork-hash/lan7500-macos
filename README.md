@@ -10,6 +10,9 @@ Ethernet interface.
 
 [Українською нижче](#українською)
 
+**Latest: [v0.3](https://github.com/kirilltihonovskywork-hash/lan7500-macos/releases/latest)**: survives Mac sleep (no more replugging after wake).
+What changed in each version: [CHANGELOG](CHANGELOG.md).
+
 > **Read before installing.** The driver is ad-hoc signed (no paid Apple Developer account),
 > so macOS loads it only with **System Integrity Protection disabled** and the boot argument
 > `amfi_get_out_of_my_way=0x1`, which turns off entitlement checks for the whole system. This
@@ -153,6 +156,8 @@ Vendor ID `0x0424` і Product ID `0x7500`. Бренд не важливий.
 
 **Перевірено:** Apple M1, macOS 27.2.1, адаптер FITO «USB2.0 Gigabit Ethernet». Має працювати на
 будь-якому Mac з Apple Silicon і macOS 15 або новішою.
+
+**Остання версія: v0.3**: адаптер більше не «відвалюється» після сну Мака. Історія змін: [CHANGELOG](CHANGELOG.md).
 
 **Встановлення** — кроки 1–4 вище: вимкнути SIP у режимі відновлення, увімкнути режим розробника
 і boot-аргумент, завантажити готовий zip з
