@@ -10,7 +10,7 @@ Ethernet interface.
 
 [Українською нижче](#українською)
 
-**Latest: [v0.3](https://github.com/kirilltihonovskywork-hash/lan7500-macos/releases/latest)**: survives Mac sleep (no more replugging after wake).
+**Latest: [v0.4](https://github.com/kirilltihonovskywork-hash/lan7500-macos/releases/latest)**: about twice as fast (~250 Mb/s down, ~220 Mb/s up on a gigabit link).
 What changed in each version: [CHANGELOG](CHANGELOG.md).
 
 > **Read before installing.** The driver is ad-hoc signed (no paid Apple Developer account),
@@ -52,11 +52,11 @@ version and adapter name, so this table can grow.
 - Recovery after the cable is unplugged and plugged back in
 - Recovery after the Mac sleeps (the chip loses its configuration in sleep; the driver detects
   that on wake and re-initialises it, no replug needed)
-- Measured: ~90 Mb/s down / ~73 Mb/s up on a 100BASE-TX link
+- Measured: ~250 Mb/s down / ~220 Mb/s up on a gigabit link (the USB 2.0 bus is the limit);
+  ~90 / ~73 Mb/s on a 100BASE-TX link
 
 Not implemented: checksum/TSO offload, multicast hash filter (all multicast is accepted), MTU
-other than 1500, wake-on-LAN. **Not tested yet:** a gigabit link (expect 200–300 Mb/s at best,
-the adapter is USB 2.0).
+other than 1500, wake-on-LAN.
 
 ## Install
 
@@ -76,7 +76,7 @@ the adapter is USB 2.0).
    Terminal:
    ```sh
    cd ~/Downloads
-   ditto -x -k lan7500-macos-v0.3.zip .
+   ditto -x -k lan7500-macos-v0.4.zip .
    xattr -dr com.apple.quarantine LAN7500Installer.app
    rm -rf /Applications/LAN7500Installer.app && mv LAN7500Installer.app /Applications/
    /Applications/LAN7500Installer.app/Contents/MacOS/LAN7500Installer activate
@@ -157,7 +157,7 @@ Vendor ID `0x0424` і Product ID `0x7500`. Бренд не важливий.
 **Перевірено:** Apple M1, macOS 27.2.1, адаптер FITO «USB2.0 Gigabit Ethernet». Має працювати на
 будь-якому Mac з Apple Silicon і macOS 15 або новішою.
 
-**Остання версія: v0.3**: адаптер більше не «відвалюється» після сну Мака. Історія змін: [CHANGELOG](CHANGELOG.md).
+**Остання версія: v0.4**: приблизно вдвічі швидше (~250 Мб/с завантаження, ~220 Мб/с віддача на гігабіті). Історія змін: [CHANGELOG](CHANGELOG.md).
 
 **Встановлення** — кроки 1–4 вище: вимкнути SIP у режимі відновлення, увімкнути режим розробника
 і boot-аргумент, завантажити готовий zip з

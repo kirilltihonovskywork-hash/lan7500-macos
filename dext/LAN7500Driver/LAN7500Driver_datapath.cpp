@@ -71,10 +71,10 @@
 #define LAN7500_EP_BULK_IN    0x81
 #define LAN7500_EP_BULK_OUT   0x02
 
-/* Non-turbo mode (BURST_CAP 0, no MEF): one frame plus its 10-byte header per transfer.
- * 4096 holds that with room to spare; the host picks the transfer length, so the device
+/* Turbo mode: one transfer carries up to BURST_CAP packets' worth of frames, so the
+ * buffer must hold the whole burst. The host picks the transfer length, so the device
  * cannot overrun it. */
-#define LAN7500_RX_BUFFER_LEN 4096
+#define LAN7500_RX_BUFFER_LEN LAN7500_RX_BURST_LEN
 
 /* Link poll interval. */
 #define LAN7500_LINK_POLL_NS  (1000ull * 1000ull * 1000ull)
@@ -90,7 +90,10 @@
  * given so a short buffer could never be written past. LAN7500_TX_MAX_FRAME rather than
  * LAN7500_FRAME_MAX (1514) leaves the four bytes of slack a CRC would occupy; the chip
  * appends the CRC itself, so those bytes are headroom, not payload. */
-#define LAN7500_TX_BUFFER_LEN (LAN7500_TX_HEADER_LEN + LAN7500_TX_MAX_FRAME)
+#define LAN7500_TX_SLOT_MAX   (LAN7500_TX_HEADER_LEN + LAN7500_TX_MAX_FRAME + 3)
+/* Several frames per transfer, each header DWORD-aligned (as lan78xx, this chip's successor,
+ * does). One frame per transfer capped TX near 130 Mb/s. */
+#define LAN7500_TX_BUFFER_LEN 16384
 
 /* How many transmitted packets get the full framing trace, including the data offset.
  * Whether the reserved headroom is present is a fixed property of the family and pool, so
@@ -325,7 +328,7 @@ LAN7500Driver::logDatapathCounters(const char *why)
     Log("counters at %{public}s -- TX accounting: dequeued %llu = returned %llu + lost %llu "
         "+ inFlight %u  (identity must hold)",
         why, ivars->txDequeued, ivars->txReturned, ivars->txLost,
-        ivars->txInFlight ? 1u : 0u);
+        ivars->txPacketCount);
     Log("counters at %{public}s -- TX detail: doorbells %llu drains %llu deferred %llu "
         "submitted %llu completions %llu frames %llu bytes %llu rejected %llu submitFail "
         "%llu errors %llu stalls %llu aborted %llu",
@@ -423,7 +426,7 @@ LAN7500Driver::quiesceDatapath(void)
           "returned=%llu lost=%llu bytes=%llu rejected=%llu submitFail=%llu stalls=%llu "
           "aborted=%llu deferred=%llu errors=%llu",
           ivars->txInFlight ? "true" : "false",
-          ivars->txPacket != nullptr ? "set (its completion has not run yet)" : "null",
+          ivars->txPacketCount != 0 ? "set (its completion has not run yet)" : "null",
           ivars->txDoorbells, ivars->txDrains, ivars->txDequeued, ivars->txSubmitted,
           ivars->txCompletions, ivars->txFrames, ivars->txReturned, ivars->txLost,
           ivars->txBytesSent, ivars->txRejected, ivars->txSubmitFailures, ivars->txStalls,
@@ -532,11 +535,13 @@ LAN7500Driver::releaseDatapath(void)
      * TX completion queue is still alive (ReleaseResources releases the queues after this
      * function), and the late TxComplete then finds txPacket null and returns nothing, so
      * the packet cannot be completed twice. */
-    if (ivars->txPacket != nullptr) {
-        IOUserNetworkPacket *packet = ivars->txPacket;
-        ivars->txPacket   = nullptr;
-        ivars->txInFlight = false;
-        txReturnPacket(ivars, packet, "in flight at teardown");
+    if (ivars->txPacketCount != 0) {
+        uint32_t n = ivars->txPacketCount;
+        ivars->txPacketCount = 0;
+        ivars->txInFlight    = false;
+        for (uint32_t i = 0; i < n; i++) {
+            txReturnPacket(ivars, ivars->txPackets[i], "in flight at teardown");
+        }
     } else if (ivars->txInFlight) {
         /* In flight with no packet recorded: a real bookkeeping fault, not teardown noise. */
         ivars->txInFlight = false;
@@ -758,7 +763,7 @@ IMPL(LAN7500Driver, RxBackoffExpired)
  *
  * `why` names the path taken, so the log distinguishes a transmitted packet from a refused
  * one without having to correlate timestamps. A null packet is accepted and ignored, which is
- * what lets callers pass ivars->txPacket unconditionally. */
+ * what lets teardown paths pass any recorded packet unconditionally. */
 static void
 txReturnPacket(LAN7500Driver_IVars *ivars, IOUserNetworkPacket *packet, const char *why)
 {
@@ -791,108 +796,87 @@ txReturnPacket(LAN7500Driver_IVars *ivars, IOUserNetworkPacket *packet, const ch
           ivars->txLost, ivars->txInFlight ? "true" : "false");
 }
 
-/* Frame one packet into the TX scratch buffer and submit it on the bulk OUT pipe.
+/* Frame one packet into the TX scratch buffer at byte offset `at`: the 8-byte command header,
+ * then the frame. Returns the bytes written (header + frame), or 0 if the packet was refused,
+ * in which case it is untouched and still the CALLER's to return.
  *
- * Returns kIOReturnSuccess only if the transfer was accepted, in which case the packet now
- * belongs to the in-flight transfer (ivars->txPacket) and TxComplete will return it. On any
- * failure the packet is untouched and still the CALLER's to return -- that split is
- * deliberate, so this function never has to know how to complete a packet and the caller
- * never has to guess whether it still owns one.
- *
- * The caller must have checked ivars->txInFlight: there is one scratch buffer, so a second
- * overlapping transfer would frame over bytes the first one is still sending. */
-static kern_return_t
-txSubmitPacket(LAN7500Driver_IVars *ivars, IOUserNetworkPacket *packet)
+ * The caller guarantees at + LAN7500_TX_SLOT_MAX <= LAN7500_TX_BUFFER_LEN and that no
+ * transfer is in flight: there is one scratch buffer. */
+static size_t
+txFramePacket(LAN7500Driver_IVars *ivars, IOUserNetworkPacket *packet, size_t at)
 {
     uint32_t frameLen = packet->getDataLength();
 
-    /* Where the frame starts: getDataVirtualAddress() returns the buffer BASE and does NOT
-     * add the packet's data offset, so the frame begins at base + getDataOff(). Adding
-     * getDataOff() is correct whatever getTxDataOffset() returns.
-     *
-     * The frame is copied into a persistent scratch buffer rather than transmitted in
-     * place: AsyncIO takes a descriptor and a length but no offset, so a zero-copy
-     * transmit would need a per-frame sub-descriptor (a kernel round trip and an
-     * allocation per frame) against a memcpy of at most 1518 bytes. That trade-off is a
-     * throughput question for later; the copy is known-safe. */
+    /* getDataVirtualAddress() returns the buffer BASE and does NOT add the packet's data
+     * offset, so the frame begins at base + getDataOff(). The copy (rather than a zero-copy
+     * transmit) is what lets several frames share one transfer. */
     size_t   dataOff = packet->getDataOff();
     uint64_t frameAt = packet->getDataVirtualAddress() + dataOff;
 
     if (ivars->txDequeued <= LAN7500_TX_TRACE_PACKETS) {
         Diag6("TX framing probe (packet %llu of the first %u): buffer base 0x%llx + "
-              "getDataOff %zu (getTxDataOffset asked for %u) = frame at 0x%llx, "
-              "dataLength=%u, linkHeaderLength=%u",
+              "getDataOff %zu = frame at 0x%llx, dataLength=%u, linkHeaderLength=%u",
               ivars->txDequeued, (unsigned int)LAN7500_TX_TRACE_PACKETS,
-              packet->getDataVirtualAddress(), dataOff,
-              (unsigned int)LAN7500_TX_HEADER_LEN, frameAt, frameLen,
+              packet->getDataVirtualAddress(), dataOff, frameAt, frameLen,
               (unsigned int)packet->getLinkHeaderLength());
     }
 
-    /* Length guard: the copy below is only as safe as this number, so a length outside
-     * the plausible range is refused rather than memcpy'd. */
+    /* Length guard: the copy below is only as safe as this number. */
     if (frameLen == 0 || frameLen > LAN7500_TX_MAX_FRAME) {
         ivars->txRejected++;
         Log("TX: REFUSING implausible length %u (0 or over %u) -- not a framing fault "
             "(rejected %llu)", frameLen, (unsigned int)LAN7500_TX_MAX_FRAME,
             ivars->txRejected);
-        return kIOReturnBadArgument;
+        return 0;
     }
 
     if (ivars->txBytes == nullptr || ivars->txBuffer == nullptr || ivars->pipeOut == nullptr
             || ivars->txAction == nullptr) {
         /* txDatapathReady should already have kept the drain loop out of here. */
         ivars->txRejected++;
-        Log("TX: the datapath is gone (txBytes=%{public}s txBuffer=%{public}s "
-            "pipeOut=%{public}s txAction=%{public}s) -- refusing a %u-byte frame",
-            ivars->txBytes  != nullptr ? "set" : "null",
-            ivars->txBuffer != nullptr ? "set" : "null",
-            ivars->pipeOut  != nullptr ? "set" : "null",
-            ivars->txAction != nullptr ? "set" : "null", frameLen);
-        return kIOReturnNotAttached;
+        Log("TX: the datapath is gone -- refusing a %u-byte frame", frameLen);
+        return 0;
     }
 
-    /* The 8-byte TX command header must physically precede the frame, so build both in the
-     * scratch buffer: header first, then the frame after it. lan7500_tx_prepend applies the
-     * protocol's own length limits (LAN7500_FRAME_MIN..LAN7500_FRAME_MAX) and returns 0
-     * rather than truncating, which is what keeps a bad length from becoming a malformed
-     * transfer the chip would interpret as something else entirely. */
-    size_t hdrLen = lan7500_tx_prepend(ivars->txBytes, LAN7500_TX_BUFFER_LEN, frameLen);
+    /* lan7500_tx_prepend applies the protocol's own length limits and returns 0 rather than
+     * truncating, so a bad length never becomes a malformed transfer. */
+    size_t hdrLen = lan7500_tx_prepend(ivars->txBytes + at, LAN7500_TX_BUFFER_LEN - at,
+                                       frameLen);
     if (hdrLen != LAN7500_TX_HEADER_LEN) {
         ivars->txRejected++;
         Log("TX: lan7500_tx_prepend REFUSED frame_len %u (outside %u..%u) -> %zu "
             "(rejected %llu)", frameLen, (unsigned int)LAN7500_FRAME_MIN,
             (unsigned int)LAN7500_FRAME_MAX, hdrLen, ivars->txRejected);
-        return kIOReturnBadArgument;
+        return 0;
     }
 
-    /* Address sanity check before the copy, the mirror of the receive-side guard:
-     * reading past a buffer faults on every frame, which IOKit's respawn loop escalates
-     * to a kernel panic. Refuse rather than memcpy. */
+    /* Address sanity check before the copy, the mirror of the receive-side guard: reading
+     * past a buffer faults on every frame, which IOKit's respawn loop escalates to a
+     * kernel panic. */
     if (frameAt < 0x100000ull || dataOff + frameLen > LAN7500_POOL_BUFFER_SIZE) {
         ivars->txRejected++;
         Log("TX: REFUSING to copy: frame address 0x%llx = base 0x%llx + offset %zu, length %u, "
-            "against a %u-byte packet buffer -- either the address is not mapped or the offset "
-            "and length do not fit, and reading past a buffer would fault and, via the dext "
-            "respawn loop, panic the kernel (rejected %llu)",
+            "against a %u-byte packet buffer (rejected %llu)",
             frameAt, packet->getDataVirtualAddress(), dataOff, frameLen,
             (unsigned int)LAN7500_POOL_BUFFER_SIZE, ivars->txRejected);
-        return kIOReturnBadArgument;
+        return 0;
     }
 
-    memcpy(ivars->txBytes + hdrLen, reinterpret_cast<const void *>(frameAt), frameLen);
+    memcpy(ivars->txBytes + at + hdrLen, reinterpret_cast<const void *>(frameAt), frameLen);
+    return hdrLen + frameLen;
+}
 
-    uint32_t xferLen = (uint32_t)(hdrLen + frameLen);
-
+/* Submit the framed batch (xferLen bytes of ivars->txBytes) on the bulk OUT pipe. On
+ * failure the batch's packets are returned to the stack here. */
+static void
+txSubmitBatch(LAN7500Driver_IVars *ivars, uint32_t xferLen)
+{
     /* Set BEFORE AsyncIO: the completion cannot run until this returns (same dispatch
-     * queue), but ordering the state first leaves no window where the flags disagree with
-     * reality, and the failure branch below undoes them rather than the success path
-     * remembering to set them. */
+     * queue), and the failure branch undoes it. */
     ivars->txInFlight = true;
-    ivars->txPacket   = packet;
 
     /* completionTimeoutMs 0: the USB stack completes every accepted transfer one way or
-     * another (an error on device removal, kIOReturnAborted on Abort), so a timeout would
-     * only guard against a stack bug at the cost of dropping frames to a slow device. */
+     * another (an error on device removal, kIOReturnAborted on Abort). */
     kern_return_t ret = ivars->pipeOut->AsyncIO(ivars->txBuffer, xferLen, ivars->txAction, 0);
     if (ret == kUSBHostReturnPipeStalled) {
         /* Same halt as on bulk IN after a link drop; clear it and retry once. */
@@ -901,72 +885,68 @@ txSubmitPacket(LAN7500Driver_IVars *ivars, IOUserNetworkPacket *packet)
         ret = ivars->pipeOut->AsyncIO(ivars->txBuffer, xferLen, ivars->txAction, 0);
     }
     if (ret != kIOReturnSuccess) {
-        ivars->txInFlight = false;
-        ivars->txPacket   = nullptr;
+        uint32_t n = ivars->txPacketCount;
+        ivars->txInFlight    = false;
+        ivars->txPacketCount = 0;
         ivars->txSubmitFailures++;
-        Log("TX: AsyncIO(bulk OUT 0x%02x, %u bytes) FAILED: 0x%x (submit failures %llu) -- "
-            "the packet goes back to the stack undelivered", LAN7500_EP_BULK_OUT, xferLen,
-            ret, ivars->txSubmitFailures);
-        return ret;
+        Log("TX: AsyncIO(bulk OUT 0x%02x, %u bytes, %u frames) FAILED: 0x%x (submit failures "
+            "%llu) -- the packets go back to the stack undelivered", LAN7500_EP_BULK_OUT,
+            xferLen, n, ret, ivars->txSubmitFailures);
+        for (uint32_t i = 0; i < n; i++) {
+            txReturnPacket(ivars, ivars->txPackets[i], "not transmitted");
+        }
+        return;
     }
 
     ivars->txSubmitted++;
-    Diag6("TX: submitted transfer #%llu on bulk OUT 0x%02x: %u bytes = %zu-byte header "
-          "(cmd_a 0x%02x%02x%02x%02x cmd_b 0x%02x%02x%02x%02x) + %u-byte frame",
-          ivars->txSubmitted, LAN7500_EP_BULK_OUT, xferLen, hdrLen,
-          ivars->txBytes[3], ivars->txBytes[2], ivars->txBytes[1], ivars->txBytes[0],
-          ivars->txBytes[7], ivars->txBytes[6], ivars->txBytes[5], ivars->txBytes[4],
-          frameLen);
-    return kIOReturnSuccess;
+    Diag6("TX: submitted transfer #%llu on bulk OUT 0x%02x: %u bytes, %u frames",
+          ivars->txSubmitted, LAN7500_EP_BULK_OUT, xferLen, ivars->txPacketCount);
 }
 
-/* Consume the TX submission queue: transmit what can be transmitted now, complete every
- * packet taken, and leave the rest queued.
+/* Consume the TX submission queue: pack everything queued (up to the buffer) into one
+ * transfer, complete every packet refused, and leave the rest queued.
  *
  * Called from TWO places, and both are necessary:
  *  - TxDataAvailable, the doorbell, when the stack makes the queue non-empty;
- *  - TxComplete, because the doorbell is EDGE-triggered. A packet the stack enqueued while a
- *    transfer was in flight has already had its notification spent, so if the completion did
- *    not pull it, it would sit in the queue until the next unrelated enqueue happened to ring
- *    the bell again -- which looks exactly like a stall.
+ *  - TxComplete, because the doorbell is EDGE-triggered. Packets the stack enqueued while a
+ *    transfer was in flight have already had their notification spent, so the completion
+ *    must pull them -- which is also what makes batching happen under load.
  *
- * ONE packet per DequeuePackets call, not a batch: with one transfer in flight a second
- * packet can only be held, and a held packet is what the accounting rule avoids. Taking
- * them one at a time keeps the only packet this function is responsible for in `packet`.
- * Backpressure is applied by not consuming -- the packets stay in the submission queue.
- *
- * requestDequeue() is not used: the queue was built with the dispatch-queue overload of
- * Create and has no DequeueAction, and this already runs on the driver's dispatch queue,
- * so calling the drain directly is both simpler and free of assumptions. */
+ * ONE packet per DequeuePackets call, and only while a maximum-size frame still fits, so a
+ * dequeued packet always has room and nothing is ever held outside the batch. Backpressure
+ * is applied by not consuming -- the packets stay in the submission queue. */
 static void
 txDrainSubmission(LAN7500Driver_IVars *ivars, const char *why)
 {
     ivars->txDrains++;
 
     if (ivars->txSubmit == nullptr || ivars->txComplete == nullptr) {
-        Log("TX drain (%{public}s): the packet queues are gone (txSubmit=%{public}s "
-            "txComplete=%{public}s) -- nothing consumed", why,
-            ivars->txSubmit   != nullptr ? "set" : "null",
-            ivars->txComplete != nullptr ? "set" : "null");
+        Log("TX drain (%{public}s): the packet queues are gone -- nothing consumed", why);
         return;
     }
     /* The teardown gate: quiesceDatapath clears this before aborting the bulk OUT pipe,
-     * and the aborted transfer's completion can call this from inside that abort.
-     * Consuming a packet here would frame it into a buffer about to be released. */
+     * and the aborted transfer's completion can call this from inside that abort. */
     if (!ivars->txDatapathReady) {
-        Diag6("TX drain (%{public}s): the datapath is being torn down -- not consuming "
-              "(anything still queued is the stack's, and is never taken from it)", why);
+        Diag6("TX drain (%{public}s): the datapath is being torn down -- not consuming", why);
+        return;
+    }
+    if (ivars->txInFlight) {
+        /* TxComplete will call this again, which is what releases the queue. */
+        ivars->txDeferred++;
+        Diag6("TX drain (%{public}s): a transfer is already in flight -- leaving the queue "
+              "alone (deferred %llu)", why, ivars->txDeferred);
         return;
     }
 
-    uint32_t taken = 0;
-    uint32_t sent  = 0;
+    uint32_t taken  = 0;
     uint32_t failed = 0;
+    size_t   at     = 0;      /* next frame's DWORD-aligned offset */
+    size_t   end    = 0;      /* end of the last framed byte       */
 
-    /* Bounded without a counter: each iteration either submits (setting txInFlight and
-     * ending the loop) or disposes of one packet, and the pool holds a fixed number, so
-     * the stack cannot present more without first getting some back. */
-    while (!ivars->txInFlight) {
+    /* Bounded: each iteration either frames a packet (advancing `at`) or disposes of one,
+     * and the pool holds a fixed number. */
+    while (ivars->txPacketCount < LAN7500_TX_BATCH_MAX
+           && at + LAN7500_TX_SLOT_MAX <= LAN7500_TX_BUFFER_LEN) {
         IOUserNetworkPacket *packet = nullptr;
         uint32_t             count  = ivars->txSubmit->DequeuePackets(&packet, 1);
 
@@ -974,8 +954,6 @@ txDrainSubmission(LAN7500Driver_IVars *ivars, const char *why)
             break;                              /* the queue is empty: the normal exit */
         }
         if (packet == nullptr) {
-            /* A count with no packet. Nothing to account for and nothing to retry, but
-             * continuing could spin, so stop and say so. */
             ivars->txErrors++;
             Log("TX drain (%{public}s): DequeuePackets returned %u with a NULL packet -- "
                 "stopping this drain (errors %llu)", why, count, ivars->txErrors);
@@ -985,31 +963,28 @@ txDrainSubmission(LAN7500Driver_IVars *ivars, const char *why)
         ivars->txDequeued++;
         taken++;
 
-        kern_return_t sret = txSubmitPacket(ivars, packet);
-        if (sret == kIOReturnSuccess) {
-            /* The packet now belongs to the in-flight transfer; TxComplete returns it. This
-             * is the ONE path on which this function does not complete a packet it took. */
-            sent++;
-            continue;                           /* txInFlight is set, so the loop ends here */
+        size_t n = txFramePacket(ivars, packet, at);
+        if (n == 0) {
+            failed++;
+            txReturnPacket(ivars, packet, "not transmitted");
+            continue;
         }
-        failed++;
-        txReturnPacket(ivars, packet, "not transmitted");
+        ivars->txPackets[ivars->txPacketCount++] = packet;
+        end = at + n;
+        size_t next = (end + 3) & ~(size_t)3;
+        memset(ivars->txBytes + end, 0, next - end);   /* alignment padding */
+        at = next;
     }
 
-    if (ivars->txInFlight && sent == 0) {
-        /* Entered or left with someone else's transfer still running, so whatever is queued
-         * stays queued. TxComplete will call this again, which is what releases it. */
-        ivars->txDeferred++;
-        Diag6("TX drain (%{public}s): a transfer is already in flight -- consumed nothing, "
-              "leaving the queue alone (deferred %llu)", why, ivars->txDeferred);
-        return;
+    if (ivars->txPacketCount != 0) {
+        txSubmitBatch(ivars, (uint32_t)end);
     }
 
-    Diag6("TX drain (%{public}s): took %u, submitted %u, refused %u; inFlight=%{public}s "
+    Diag6("TX drain (%{public}s): took %u, framed %u, refused %u; inFlight=%{public}s "
           "totals dequeued=%llu submitted=%llu returned=%llu frames=%llu rejected=%llu "
-          "lost=%llu", why, taken, sent, failed, ivars->txInFlight ? "true" : "false",
-          ivars->txDequeued, ivars->txSubmitted, ivars->txReturned, ivars->txFrames,
-          ivars->txRejected, ivars->txLost);
+          "lost=%llu", why, taken, ivars->txPacketCount, failed,
+          ivars->txInFlight ? "true" : "false", ivars->txDequeued, ivars->txSubmitted,
+          ivars->txReturned, ivars->txFrames, ivars->txRejected, ivars->txLost);
 }
 
 /* The TX doorbell. Called when the stack makes the TX submission queue's data queue
@@ -1478,9 +1453,9 @@ IMPL(LAN7500Driver, TxComplete)
      * is free and the packet is ours to dispose of. Taking the pointer and clearing the
      * ivar together makes double completion impossible -- a second completion for the same
      * transfer finds a null packet and returns nothing. */
-    IOUserNetworkPacket *packet = ivars->txPacket;
-    ivars->txPacket   = nullptr;
-    ivars->txInFlight = false;
+    uint32_t packetCount = ivars->txPacketCount;
+    ivars->txPacketCount = 0;
+    ivars->txInFlight    = false;
     ivars->txCompletions++;
 
     /* The TX half of the serialisation guard the other two callbacks carry. Skipped once
@@ -1498,11 +1473,11 @@ IMPL(LAN7500Driver, TxComplete)
     Diag6("TxComplete #%llu: status 0x%x, %u bytes, ts %llu (packet %{public}s, "
           "datapath %{public}s, submitted=%llu frames=%llu errors=%llu)",
           ivars->txCompletions, status, actualByteCount, completionTimestamp,
-          packet != nullptr ? "held" : "NONE",
+          packetCount != 0 ? "held" : "NONE",
           ivars->txDatapathReady ? "live" : "tearing down", ivars->txSubmitted,
           ivars->txFrames, ivars->txErrors);
 
-    if (packet == nullptr && ivars->txDatapathReady) {
+    if (packetCount == 0 && ivars->txDatapathReady) {
         /* A completion with no packet recorded while the datapath is LIVE: a transfer
          * completed twice or a submit did not record its packet, both bookkeeping bugs that
          * would otherwise be invisible. During teardown a null packet is expected --
@@ -1516,7 +1491,7 @@ IMPL(LAN7500Driver, TxComplete)
     const char *why = "transmitted";
 
     if (status == kIOReturnSuccess) {
-        ivars->txFrames++;
+        ivars->txFrames += packetCount;
         ivars->txBytesSent += actualByteCount;
         /* Linux marks smsc75xx FLAG_SEND_ZLP: a transfer that is an exact multiple of the
          * 512-byte bulk max packet has no short packet to end it, so the chip would wait
@@ -1564,7 +1539,9 @@ IMPL(LAN7500Driver, TxComplete)
     }
 
     /* THE ONE RETURN, on every path. */
-    txReturnPacket(ivars, packet, why);
+    for (uint32_t i = 0; i < packetCount; i++) {
+        txReturnPacket(ivars, ivars->txPackets[i], why);
+    }
 
     /* And then pull whatever arrived while that transfer was running. The doorbell is
      * edge-triggered, so its notification for those packets has already been spent: without

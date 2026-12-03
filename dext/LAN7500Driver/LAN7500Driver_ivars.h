@@ -26,6 +26,9 @@
  * the family reserves. */
 #define LAN7500_POOL_PACKET_COUNT 64
 #define LAN7500_POOL_BUFFER_SIZE  2048
+/* Most frames packed into one bulk OUT transfer (the TX buffer size binds first for
+ * full-size frames). */
+#define LAN7500_TX_BATCH_MAX      32
 
 class IOUSBHostInterface;
 class IOUSBHostPipe;
@@ -101,7 +104,10 @@ struct LAN7500Driver_IVars {
      * the packets in the submission queue rather than dropping them, and TxComplete clears
      * it before doing anything else. */
     bool                      txInFlight;
-    IOUserNetworkPacket      *txPacket;    /* the packet the in-flight TX belongs to */
+    /* The packets the in-flight transfer carries: one bulk OUT transfer packs every frame
+     * that queued up while the previous one was on the wire. Empty when !txInFlight. */
+    IOUserNetworkPacket      *txPackets[LAN7500_TX_BATCH_MAX];
+    uint32_t                  txPacketCount;
     /* True between the end of setupDatapath() and the first statement of
      * quiesceDatapath(); the drain loop's gate. quiesceDatapath aborts the bulk OUT pipe
      * synchronously, and the aborted transfer's TxComplete can be delivered while that
@@ -152,7 +158,7 @@ struct LAN7500Driver_IVars {
     uint64_t                  rxBackoffWakes;       /* timer callbacks delivered      */
     uint64_t                  rxFrames;
     uint64_t                  rxDropped;
-    uint64_t                  txFrames;             /* transfers that completed successfully */
+    uint64_t                  txFrames;             /* frames in transfers that completed OK */
     uint64_t                  txErrors;
     /* TX counters, not state: nothing branches on them. The load-bearing pair is
      * txDequeued vs (txReturned + txLost): every packet taken off the submission queue is

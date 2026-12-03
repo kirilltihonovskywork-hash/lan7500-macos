@@ -120,9 +120,11 @@ int lan7500_init_seq(const lan7500_io *io, const uint8_t mac[6], bool promiscuou
 
     CHK(rmw(io, LAN7500_REG_HW_CFG, 0, LAN7500_HW_CFG_BIR));
 
-    /* Non-turbo: one frame per bulk IN transfer (BURST_CAP 0, no MEF/BCE). */
-    CHK(io->write(io->ctx, LAN7500_REG_BURST_CAP, 0));
+    /* Turbo: the chip packs several frames into one bulk IN transfer of up to
+     * LAN7500_RX_BURST_LEN bytes. One frame per transfer capped RX near 120 Mb/s. */
+    CHK(io->write(io->ctx, LAN7500_REG_BURST_CAP, LAN7500_BURST_CAP_INIT));
     CHK(io->write(io->ctx, LAN7500_REG_BULK_IN_DLY, LAN7500_BULK_IN_DLY_INIT));
+    CHK(rmw(io, LAN7500_REG_HW_CFG, 0, LAN7500_HW_CFG_MEF | LAN7500_HW_CFG_BCE));
     CHK(io->write(io->ctx, LAN7500_REG_FCT_RX_FIFO_END, LAN7500_RX_FIFO_END_INIT));
     CHK(io->write(io->ctx, LAN7500_REG_FCT_TX_FIFO_END, LAN7500_TX_FIFO_END_INIT));
     CHK(io->write(io->ctx, LAN7500_REG_INT_STS, LAN7500_INT_STS_CLEAR_ALL));

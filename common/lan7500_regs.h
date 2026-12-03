@@ -41,6 +41,8 @@
 
 #define LAN7500_HW_CFG_LRST         0x00000002u
 #define LAN7500_HW_CFG_BIR          0x00000080u
+#define LAN7500_HW_CFG_MEF          0x00000010u   /* multiple frames per bulk IN */
+#define LAN7500_HW_CFG_BCE          0x00000004u   /* burst cap enable            */
 
 #define LAN7500_PMT_CTL_PHY_RST     0x00000010u
 #define LAN7500_PMT_CTL_PHY_PWRUP   0x00000400u
@@ -138,7 +140,11 @@
 #define LAN7500_RX_CMD_A_FCS        0x00010000u
 #define LAN7500_RX_CRC_LEN          4
 
-/* ---- init values (Linux smsc75xx_reset, non-turbo) ---- */
+/* ---- init values (Linux smsc75xx_reset, turbo mode at high speed) ---- */
+/* Bulk IN transfer size the host must post: the chip packs frames up to BURST_CAP
+ * 512-byte USB packets into one transfer. */
+#define LAN7500_RX_BURST_LEN        (16u * 1024u + 5u * 512u)
+#define LAN7500_BURST_CAP_INIT      (LAN7500_RX_BURST_LEN / 512u)
 #define LAN7500_BULK_IN_DLY_INIT    0x00002000u
 #define LAN7500_RX_FIFO_END_INIT    ((20u * 1024u - 512u) / 512u)
 #define LAN7500_TX_FIFO_END_INIT    ((12u * 1024u - 512u) / 512u)

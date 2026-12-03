@@ -138,7 +138,7 @@ int main(int argc, char **argv)
         rc = usb_bulk_out(dev, f, sizeof f);
         printf("TX ARP who-has %u.%u.%u.%u: %s\n", tip[0], tip[1], tip[2], tip[3], usb_strerror(rc));
 
-        static uint8_t rx[4096];
+        static uint8_t rx[LAN7500_RX_BURST_LEN];
         int frames = 0;
         for (int t = 0; t < 10; t++) {
             uint32_t n = sizeof rx;

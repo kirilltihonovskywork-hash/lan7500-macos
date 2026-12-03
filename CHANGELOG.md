@@ -2,6 +2,19 @@
 
 Prebuilt downloads for every version: [Releases](https://github.com/kirilltihonovskywork-hash/lan7500-macos/releases).
 
+## v0.4 — 2026-12-03
+
+**About twice as fast in both directions.**
+
+- Receive: the chip now packs several frames into one USB transfer (the "turbo mode" the
+  Linux driver uses) instead of one frame per transfer.
+- Transmit: frames that queue up while a transfer is on the wire go out together in the next
+  one.
+- Measured on a gigabit link: ~120 → ~250 Mb/s down, ~133 → ~220 Mb/s up, no packet loss or
+  TCP retransmissions. That is close to what a USB 2.0 adapter can do.
+
+Updating: install the new release, then replug the adapter.
+
 ## v0.3 — 2026-12-02
 
 **Fixed: the adapter no longer dies after the Mac sleeps.**
